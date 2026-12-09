@@ -36,3 +36,30 @@ docker compose exec -T db psql -U service_operations -d service_operations -c 'S
 ```
 
 The query should return 15 pending tickets.
+
+## Ticket API
+
+Start PostgreSQL, install the runtime dependencies, and run FastAPI:
+
+```sh
+python -m pip install -r requirements.txt
+export DATABASE_URL='postgresql://service_operations:local_dev_password@127.0.0.1:5432/service_operations'
+python -m uvicorn main:app
+```
+
+`POST /tickets` accepts nonblank `title` and `description` strings and optional
+nullable `category_hint` and `priority_hint` strings. It returns the committed
+pending Ticket with HTTP 201. The interactive API documentation is available
+at `/docs`.
+
+## Tests
+
+Install the development dependencies and set `TEST_DATABASE_URL` to a
+disposable PostgreSQL database where the test role can create schemas. Tests
+initialize and remove a separate schema per case using the repository schema.
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m mypy main.py tests
+python -m pytest
+```
