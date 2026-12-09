@@ -70,21 +70,29 @@ def test_creates_pending_ticket_and_returns_committed_details(client, database_u
     }
 
 
-@pytest.mark.parametrize("hints", [{}, {"category_hint": None, "priority_hint": None}])
-def test_accepts_omitted_or_null_hints(client, database_url, hints):
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {},
+        {"category_hint": None, "priority_hint": None},
+        {"category_hint": "account"},
+        {"priority_hint": "high"},
+    ],
+)
+def test_accepts_independently_optional_hints(client, database_url, hints):
     response = client.post(
         "/tickets", json={"title": "Help", "description": "Please assist.", **hints}
     )
 
     assert response.status_code == 201
     ticket = response.json()
-    assert ticket["category_hint"] is None
-    assert ticket["priority_hint"] is None
+    expected = (hints.get("category_hint"), hints.get("priority_hint"))
+    assert (ticket["category_hint"], ticket["priority_hint"]) == expected
     with psycopg.connect(database_url) as connection:
         assert connection.execute(
             "SELECT category_hint, priority_hint FROM tickets WHERE id = %s",
             (ticket["id"],),
-        ).fetchone() == (None, None)
+        ).fetchone() == expected
 
 
 @pytest.mark.parametrize(
@@ -107,6 +115,18 @@ def test_invalid_ticket_returns_422_without_inserting(client, database_url, payl
     assert ["body", field] in [error["loc"] for error in response.json()["detail"]]
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT count(*) FROM tickets").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("title", [r'"\ud800"', "NaN"])
+def test_invalid_title_can_be_reported_as_json(client, title):
+    response = client.post(
+        "/tickets",
+        content=f'{{"title":{title},"description":"Request"}}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "title"]
 
 
 def test_unavailable_database_returns_503(client, monkeypatch):

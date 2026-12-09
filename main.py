@@ -1,10 +1,12 @@
 from datetime import datetime
+from json import dumps
 from logging import getLogger
 from os import environ
 from typing import Annotated, Literal, Optional
 
 import psycopg
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
@@ -41,6 +43,20 @@ class CreatedTicket(BaseModel):
 
 
 app = FastAPI()
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, error: RequestValidationError) -> Response:
+    # Rejected inputs can contain values that cannot be serialized as JSON.
+    detail = [
+        {"loc": item["loc"], "msg": item["msg"], "type": item["type"]}
+        for item in error.errors()
+    ]
+    return Response(
+        dumps({"detail": detail}),
+        status_code=422,
+        media_type="application/json",
+    )
 
 
 @app.post("/tickets", status_code=status.HTTP_201_CREATED)
