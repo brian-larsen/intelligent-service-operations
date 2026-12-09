@@ -1,0 +1,5 @@
+/db/
+/venv/
+
+# Code Editor
+/.idea/
