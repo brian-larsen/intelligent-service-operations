@@ -1,6 +1,7 @@
 import os
 from datetime import datetime
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
@@ -31,7 +32,10 @@ def database_url(monkeypatch):
 
 
 @pytest.fixture
-def client():
+def client(request):
+    if "database_url" in request.fixturenames:
+        request.getfixturevalue("database_url")
+
     from main import app
 
     with TestClient(app) as test_client:
@@ -66,6 +70,7 @@ def test_creates_pending_ticket_and_returns_committed_details(client, database_u
     assert row is not None
     assert row == {
         **ticket,
+        **{field: row[field] for field in ("status", "category", "priority")},
         "created_at": datetime.fromisoformat(ticket["created_at"].replace("Z", "+00:00")),
     }
 
@@ -155,3 +160,171 @@ def test_failed_commit_returns_500_without_inserting(client, database_url):
     assert response.json() == {"detail": "Could not create ticket"}
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT count(*) FROM tickets").fetchone() == (0,)
+
+
+def wait_for_classification(client, ticket_id):
+    deadline = monotonic() + 5
+    while True:
+        response = client.get(f"/tickets/{ticket_id}")
+        assert response.status_code == 200
+        ticket = response.json()
+        if ticket["status"] != "pending" or monotonic() >= deadline:
+            return ticket
+        sleep(0.02)
+
+
+def test_worker_classifies_committed_ticket(client, database_url, caplog):
+    caplog.set_level("INFO")
+    title = "Order checkout fails for all customers"
+    description = "Confidential storefront details."
+    response = client.post("/tickets", json={"title": title, "description": description})
+    assert response.status_code == 201
+    created = response.json()
+    assert (created["status"], created["category"], created["priority"]) == (
+        "pending", None, None
+    )
+
+    ticket = wait_for_classification(client, created["id"])
+    assert (ticket["status"], ticket["category"], ticket["priority"]) == (
+        "classified", "bug", "urgent"
+    )
+    deadline = monotonic() + 5
+    while '"trigger": "worker"' not in caplog.text and monotonic() < deadline:
+        sleep(0.02)
+    assert f'"ticket_id": {ticket["id"]}' in caplog.text
+    assert '"trigger": "worker"' in caplog.text
+    assert '"category_source": "rule:checkout fails"' in caplog.text
+    assert '"priority_source": "rule:all customers"' in caplog.text
+    assert title not in caplog.text
+    assert description not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("title", "description", "hints", "expected"),
+    [
+        ("Password reset", "ADMINISTRATOR  INVITATION for all agents and all customers.",
+         {"category_hint": "billing", "priority_hint": "low"}, ("security", "urgent")),
+        ("Refund", "A duplicate payment.",
+         {"priority_hint": " HIGH "}, ("billing", "high")),
+        ("Help", "This affects all agents.",
+         {"category_hint": "integration"}, ("integration", "high")),
+        ("Webhookish", "Refundable for small customers.",
+         {"category_hint": "unknown"}, ("other", "normal")),
+        ("Dark mode", "Please add it.", {}, ("feature request", "normal")),
+    ],
+)
+def test_classification_rules_and_fallbacks(client, database_url, title, description,
+                                            hints, expected):
+    created = client.post("/tickets", json={
+        "title": title, "description": description, **hints
+    }).json()
+    ticket = wait_for_classification(client, created["id"])
+    assert (ticket["category"], ticket["priority"]) == expected
+
+
+def test_worker_recovers_pending_row_after_restart(database_url):
+    from main import app
+
+    with TestClient(app):
+        pass
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "INSERT INTO tickets (id, title, description) VALUES (1, 'Webhook', 'Help')"
+        )
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "UPDATE tickets SET status = 'classified', category = 'other', priority = 'low'"
+        )
+        connection.rollback()
+
+    with TestClient(app) as restarted:
+        ticket = wait_for_classification(restarted, 1)
+        assert (ticket["category"], ticket["priority"]) == ("integration", "normal")
+
+
+def set_classification_failure(database_url, enabled):
+    with psycopg.connect(database_url) as connection:
+        if enabled:
+            connection.execute(
+                """
+                ALTER TABLE tickets ADD CONSTRAINT reject_classification
+                CHECK (status <> 'classified' OR category = 'security') NOT VALID
+                """
+            )
+        else:
+            connection.execute("ALTER TABLE tickets DROP CONSTRAINT reject_classification")
+
+
+def test_failed_classification_requires_manual_retry(client, database_url, caplog):
+    caplog.set_level("INFO")
+    set_classification_failure(database_url, True)
+    created = client.post("/tickets", json={"title": "Refund", "description": "Help"}).json()
+    path = f'/tickets/{created["id"]}'
+    failed = wait_for_classification(client, created["id"])
+    assert (failed["status"], failed["category"], failed["priority"]) == (
+        "classification_failed", None, None
+    )
+
+    set_classification_failure(database_url, False)
+    assert client.get(path).json() == failed
+    response = client.post(f"{path}/classify")
+    assert response.status_code == 200
+    assert (response.json()["category"], response.json()["priority"]) == ("billing", "normal")
+    assert client.get(path).json() == response.json()
+    assert '"outcome": "classification_failed"' in caplog.text
+    assert '"trigger": "manual"' in caplog.text
+
+
+def test_force_reclassifies_and_preserves_last_result_on_failure(client, database_url, caplog):
+    caplog.set_level("INFO")
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            """
+            INSERT INTO tickets (id, title, description, status, category, priority)
+            VALUES (1, 'Refund', 'Help', 'classified', 'other', 'low')
+            """
+        )
+
+    stored = client.get("/tickets/1").json()
+    assert client.post("/tickets/1/classify").json() == stored
+    assert "Ticket classification" not in caplog.text
+
+    updated = client.post("/tickets/1/classify?force=true")
+    assert updated.status_code == 200
+    assert (updated.json()["category"], updated.json()["priority"]) == ("billing", "normal")
+    assert '"previous_category": "other"' in caplog.text
+    assert '"previous_priority": "low"' in caplog.text
+
+    caplog.clear()
+    set_classification_failure(database_url, True)
+    assert client.post("/tickets/1/classify?force=true").status_code == 500
+    assert client.get("/tickets/1").json() == updated.json()
+    assert '"trigger": "forced"' in caplog.text
+    assert '"outcome": "classification_failed"' in caplog.text
+    assert '"previous_category": "billing"' in caplog.text
+
+
+def test_worker_and_manual_request_share_one_initial_decision(database_url, caplog):
+    from main import app
+
+    caplog.set_level("INFO")
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "INSERT INTO tickets (id, title, description) VALUES (1, 'Blank screen', 'Help')"
+        )
+
+    with TestClient(app) as client:
+        response = client.post("/tickets/1/classify")
+        assert response.status_code == 200
+        assert response.json() == client.get("/tickets/1").json()
+        assert (response.json()["category"], response.json()["priority"]) == ("bug", "normal")
+
+    decisions = [record for record in caplog.records
+                 if record.getMessage().startswith("Ticket classification ")]
+    assert len(decisions) == 1
+    assert '"outcome": "classified"' in decisions[0].getMessage()
+
+
+def test_missing_ticket_returns_404(client, database_url):
+    assert client.get("/tickets/1").status_code == 404
+    assert client.post("/tickets/1/classify").status_code == 404

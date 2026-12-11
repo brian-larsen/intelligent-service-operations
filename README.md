@@ -52,6 +52,16 @@ nullable `category_hint` and `priority_hint` strings. It returns the committed
 pending Ticket with HTTP 201. The interactive API documentation is available
 at `/docs`.
 
+The worker picks up pending Tickets automatically, including rows already in
+PostgreSQL at application startup. Use `GET /tickets/{id}` to poll for the stored
+Category and Priority.
+
+Use `POST /tickets/{id}/classify` to classify a pending Ticket immediately, retry
+a failed Classification, or retrieve a stored successful result. Add
+`?force=true` to reevaluate a classified Ticket. A failed reevaluation returns
+HTTP 500 and preserves the previous values. Classification decisions appear in
+the application logs.
+
 ## Tests
 
 Install the development dependencies and set `TEST_DATABASE_URL` to a

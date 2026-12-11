@@ -4,4 +4,4 @@ Ticket creation returns as soon as PostgreSQL commits the ticket with `pending` 
 
 ## Consequences
 
-If a process stops before the classification transaction commits, PostgreSQL rolls back the transaction and releases the lock. A ticket that was pending is then eligible for the worker again. A completed attempt that records `classification_failed` requires a manual retry. Once a ticket is classified, subsequent classification requests return its stored result.
+If a process stops before the classification transaction commits, PostgreSQL rolls back the transaction and releases the lock. A ticket that was pending is then eligible for the worker again. A completed attempt that records `classification_failed` requires a manual retry. Once a ticket is classified, ordinary classification requests return its stored result. A request with `force=true` reevaluates the ticket under the same row lock. A successful reevaluation replaces both values atomically, and a failed reevaluation preserves the last successful classification.
