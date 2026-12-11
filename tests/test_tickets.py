@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
@@ -8,7 +9,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
 
@@ -20,7 +21,9 @@ def database_url(monkeypatch):
     with psycopg.connect(base_url, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema_name))
         try:
-            url = make_conninfo(base_url, options=f"-c search_path={schema}")
+            url = make_conninfo(
+                base_url, options=f"-c search_path={schema}", application_name=schema
+            )
             with psycopg.connect(url) as setup:
                 setup.execute(
                     (Path(__file__).resolve().parents[1] / "db/schema.sql").read_text()
@@ -266,6 +269,11 @@ def test_failed_classification_requires_manual_retry(client, database_url, caplo
     )
 
     set_classification_failure(database_url, False)
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "INSERT INTO tickets (id, title, description) VALUES (100, 'Help', 'Control')"
+        )
+    assert wait_for_classification(client, 100)["status"] == "classified"
     assert client.get(path).json() == failed
     response = client.post(f"{path}/classify")
     assert response.status_code == 200
@@ -304,20 +312,59 @@ def test_force_reclassifies_and_preserves_last_result_on_failure(client, databas
     assert '"previous_category": "billing"' in caplog.text
 
 
+def wait_for_blocked_connections(connection, application_name, count):
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        row = connection.execute(
+            """
+            SELECT count(*) FROM pg_stat_activity
+            WHERE application_name = %s AND wait_event_type = 'Lock'
+            """,
+            (application_name,),
+        ).fetchone()
+        if row == (count,):
+            return
+        sleep(0.01)
+    pytest.fail(f"Expected {count} connections to block on PostgreSQL locks")
+
+
 def test_worker_and_manual_request_share_one_initial_decision(database_url, caplog):
     from main import app
 
     caplog.set_level("INFO")
-    with psycopg.connect(database_url) as connection:
+    application_name = conninfo_to_dict(database_url)["application_name"]
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        # Pause a Classification write while the competing HTTP request arrives.
         connection.execute(
-            "INSERT INTO tickets (id, title, description) VALUES (1, 'Blank screen', 'Help')"
+            """
+            CREATE FUNCTION pause_classification() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(1, TG_RELID::integer);
+                RETURN NEW;
+            END
+            $$;
+            CREATE TRIGGER pause_classification BEFORE UPDATE ON tickets
+                FOR EACH ROW EXECUTE FUNCTION pause_classification();
+            """
         )
-
-    with TestClient(app) as client:
-        response = client.post("/tickets/1/classify")
-        assert response.status_code == 200
-        assert response.json() == client.get("/tickets/1").json()
-        assert (response.json()["category"], response.json()["priority"]) == ("bug", "normal")
+        lock_sql = "(1, 'tickets'::regclass::integer)"
+        with TestClient(app) as client, ThreadPoolExecutor() as requests:
+            connection.execute(f"SELECT pg_advisory_lock{lock_sql}")
+            try:
+                connection.execute(
+                    "INSERT INTO tickets (id, title, description) VALUES (1, 'Blank screen', 'Help')"
+                )
+                wait_for_blocked_connections(connection, application_name, 1)
+                manual = requests.submit(client.post, "/tickets/1/classify")
+                wait_for_blocked_connections(connection, application_name, 2)
+            finally:
+                connection.execute(f"SELECT pg_advisory_unlock{lock_sql}")
+            response = manual.result(timeout=5)
+            assert response.status_code == 200
+            assert response.json() == client.get("/tickets/1").json()
+            assert (response.json()["category"], response.json()["priority"]) == (
+                "bug", "normal"
+            )
 
     decisions = [record for record in caplog.records
                  if record.getMessage().startswith("Ticket classification ")]

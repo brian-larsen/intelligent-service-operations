@@ -101,17 +101,7 @@ def create_ticket(ticket: TicketCreate) -> CreatedTicket:
             created_ticket = CreatedTicket.model_validate(row)
     except (psycopg.Error, KeyError, ValidationError) as error:
         logger.exception("Could not create ticket")
-        if isinstance(error, psycopg.OperationalError) and (
-            error.sqlstate is None
-            or error.sqlstate.startswith("08")
-            or error.sqlstate in {"57P01", "57P02", "57P03", "53300"}
-        ):
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, "Database unavailable"
-            ) from error
-        raise HTTPException(
-            status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not create ticket"
-        ) from error
+        raise ticket_database_error(error, "Could not create ticket") from error
     return created_ticket
 
 
@@ -146,28 +136,30 @@ PRIORITY_RULES = (
 )
 
 
-def rule_matcher(rules):
-    return tuple(
-        (value, phrase, compile(r"(?<!\w)" + r"\s+".join(map(escape, phrase.split())) + r"(?!\w)", IGNORECASE))
-        for value, phrases in rules
-        for phrase in phrases
-    )
+class ClassificationRules:
+    def __init__(self, rules: tuple[tuple[str, tuple[str, ...]], ...], default: str):
+        self.default = default
+        self.values = {value for value, _ in rules}
+        self.matchers = []
+        for value, phrases in rules:
+            for phrase in phrases:
+                words = r"\s+".join(map(escape, phrase.split()))
+                pattern = compile(rf"(?<!\w){words}(?!\w)", IGNORECASE)
+                self.matchers.append((value, phrase, pattern))
+
+    def choose(self, hint: Optional[str], texts: tuple[str, str]) -> tuple[str, str]:
+        for value, phrase, pattern in self.matchers:
+            if any(pattern.search(text) for text in texts):
+                return value, f"rule:{phrase}"
+        if hint is not None:
+            normalized = hint.strip().casefold()
+            if normalized in self.values:
+                return normalized, "hint"
+        return self.default, "default"
 
 
-CATEGORY_MATCHERS = rule_matcher(CATEGORY_RULES)
-PRIORITY_MATCHERS = rule_matcher(PRIORITY_RULES)
-CATEGORIES = {value for value, _ in CATEGORY_RULES}
-PRIORITIES = {value for value, _ in PRIORITY_RULES}
-
-
-def choose_value(matchers, values, default, hint, texts):
-    for value, phrase, pattern in matchers:
-        if any(pattern.search(text) for text in texts):
-            return value, f"rule:{phrase}"
-    normalized = hint.strip().casefold() if hint is not None else None
-    if normalized in values:
-        return normalized, "hint"
-    return default, "default"
+CATEGORY_CLASSIFICATION = ClassificationRules(CATEGORY_RULES, "other")
+PRIORITY_CLASSIFICATION = ClassificationRules(PRIORITY_RULES, "normal")
 
 
 class ClassificationFailed(Exception):
@@ -175,63 +167,70 @@ class ClassificationFailed(Exception):
 
 
 def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[Ticket]:
-    with connect() as connection:
-        if ticket_id is None:
-            connection.execute("SET LOCAL statement_timeout = '5s'")
-            row = connection.execute(
-                """
-                SELECT * FROM tickets WHERE status = 'pending'
-                ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """
-            ).fetchone()
-        else:
-            row = connection.execute(
-                "SELECT * FROM tickets WHERE id = %s FOR UPDATE", (ticket_id,)
-            ).fetchone()
-        if row is None:
-            return None
-
-        ticket = Ticket.model_validate(row)
-        previously_classified = ticket.status == "classified"
-        if previously_classified and not force:
-            return ticket
-
-        decision: dict[str, object] = {
-            "ticket_id": ticket.id,
-            "trigger": "worker" if ticket_id is None else "forced" if force else "manual",
-        }
-        if force:
-            decision.update(previous_category=ticket.category, previous_priority=ticket.priority)
-        try:
-            with connection.transaction():
-                texts = (ticket.title, ticket.description)
-                category, category_source = choose_value(
-                    CATEGORY_MATCHERS, CATEGORIES, "other", ticket.category_hint, texts
-                )
-                priority, priority_source = choose_value(
-                    PRIORITY_MATCHERS, PRIORITIES, "normal", ticket.priority_hint, texts
-                )
-                updated = connection.execute(
+    decision: dict[str, object] = {}
+    trigger = "forced" if force else ("worker" if ticket_id is None else "manual")
+    try:
+        with connect() as connection:
+            if ticket_id is None:
+                connection.execute("SET LOCAL statement_timeout = '5s'")
+                row = connection.execute(
                     """
-                    UPDATE tickets SET category = %s, priority = %s, status = 'classified'
-                    WHERE id = %s RETURNING *
-                    """,
-                    (category, priority, ticket.id),
+                    SELECT * FROM tickets WHERE status = 'pending'
+                    ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """
                 ).fetchone()
-                ticket = Ticket.model_validate(updated)
-                connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
-        except Exception as error:
-            if not previously_classified:
-                connection.execute(
-                    "UPDATE tickets SET status = 'classification_failed' WHERE id = %s",
-                    (decision["ticket_id"],),
-                )
-            decision.update(outcome="classification_failed", error_type=type(error).__name__)
-        else:
-            decision.update(
-                outcome="classified", category=category, priority=priority,
-                category_source=category_source, priority_source=priority_source,
-            )
+            else:
+                row = connection.execute(
+                    "SELECT * FROM tickets WHERE id = %s FOR UPDATE", (ticket_id,)
+                ).fetchone()
+            if row is None:
+                return None
+
+            ticket = Ticket.model_validate(row)
+            previously_classified = ticket.status == "classified"
+            if previously_classified and not force:
+                return ticket
+
+            decision.update(ticket_id=ticket.id, trigger=trigger)
+            if force:
+                decision.update(previous_category=ticket.category, previous_priority=ticket.priority)
+            try:
+                with connection.transaction():
+                    texts = (ticket.title, ticket.description)
+                    category, category_source = CATEGORY_CLASSIFICATION.choose(
+                        ticket.category_hint, texts
+                    )
+                    priority, priority_source = PRIORITY_CLASSIFICATION.choose(
+                        ticket.priority_hint, texts
+                    )
+                    decision.update(category_source=category_source, priority_source=priority_source)
+                    updated = connection.execute(
+                        """
+                        UPDATE tickets SET category = %s, priority = %s, status = 'classified'
+                        WHERE id = %s RETURNING *
+                        """,
+                        (category, priority, ticket.id),
+                    ).fetchone()
+                    ticket = Ticket.model_validate(updated)
+                    # Check deferred constraints while the changes can still be rolled back
+                    # to the savepoint without releasing the Ticket lock.
+                    connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            except Exception as error:
+                if not previously_classified:
+                    connection.execute(
+                        "UPDATE tickets SET status = 'classification_failed' WHERE id = %s",
+                        (decision["ticket_id"],),
+                    )
+                decision.update(outcome="classification_failed", error_type=type(error).__name__)
+            else:
+                decision.update(outcome="classified", category=category, priority=priority)
+    except psycopg.Error as error:
+        if decision:
+            decision.pop("category", None)
+            decision.pop("priority", None)
+            decision.update(outcome="transaction_failed", error_type=type(error).__name__)
+            logger.warning("Ticket classification %s", dumps(decision))
+        raise
 
     if decision["outcome"] == "classification_failed":
         logger.warning("Ticket classification %s", dumps(decision))
