@@ -144,7 +144,7 @@ docker compose up -d --wait db
 python3 -m venv venv
 . venv/bin/activate
 python -m pip install -r requirements-dev.txt
-export DATABASE_URL='postgresql://service_operations:local_dev_password@127.0.0.1:5432/service_operations'
+export DATABASE_URL='postgresql://service_operations:local_dev_password@127.0.0.1:55432/service_operations'
 python -m uvicorn main:app --no-access-log
 ```
 
