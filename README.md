@@ -21,6 +21,16 @@ Run the last command again to create another Ticket. No seed data is required.
 Open [interactive API docs](http://localhost:8000/docs) to explore the API.
 Stop with `docker compose down`. The named volume retains Tickets across starts.
 
+### Acceptance run
+
+At commit `4b98e87`, the first smoke test passed in 31 seconds from a clean
+local Git clone on macOS arm64 with Colima and Docker Compose 5.7.0. A fresh
+BuildKit builder pulled images and installed dependencies. The run used a new
+volume and alternate host ports to avoid local conflicts. Timing excludes
+GitHub transfer. A separate cached build took 8 seconds, and a second smoke
+test on that volume classified a new Ticket. The manual walkthrough confirmed
+the POST and worker logs shared a Ticket ID and had different trace IDs.
+
 ## Architecture
 
 ```mermaid
