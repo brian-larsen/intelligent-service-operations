@@ -1,20 +1,24 @@
 from asyncio import to_thread
 from contextlib import asynccontextmanager
 from datetime import datetime
-from json import dumps
-from logging import getLogger
+import logging
 from os import environ
 from re import IGNORECASE, compile, escape
 from threading import Event, Thread
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
+from opentelemetry import trace
+from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
+from starlette.exceptions import HTTPException as HTTPError
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
-logger = getLogger("uvicorn.error.tickets")
+
+from telemetry import capture, event, failure, observe, provider, tracer
+
 TicketText = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
 
 
@@ -51,9 +55,10 @@ class CreatedTicket(Ticket):
 
 
 def connect():
-    return psycopg.connect(
+    connection = psycopg.connect(
         environ["DATABASE_URL"], connect_timeout=5, row_factory=dict_row
     )
+    return PsycopgInstrumentor.instrument_connection(connection, tracer_provider=provider)
 
 
 @asynccontextmanager
@@ -68,7 +73,61 @@ async def lifespan(_app: FastAPI):
         await to_thread(worker.join)
 
 
-app = FastAPI(lifespan=lifespan)
+class FieldError(BaseModel):
+    loc: list[Union[str, int]]
+    msg: str
+    type: str
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    trace_id: str
+    details: Optional[list[FieldError]] = None
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorBody
+
+
+app = FastAPI(lifespan=lifespan, responses={
+    500: {"model": ErrorResponse, "description": "INTERNAL_ERROR or CLASSIFICATION_FAILED"},
+    503: {"model": ErrorResponse, "description": "DATABASE_UNAVAILABLE"},
+})
+ticket_errors: dict[Union[int, str], dict] = {
+    422: {"model": ErrorResponse, "description": "VALIDATION_ERROR"},
+    404: {"model": ErrorResponse, "description": "TICKET_NOT_FOUND"},
+}
+
+app.middleware("http")(observe)
+
+
+@app.get("/health/live")
+def live():
+    return {"status": "live"}
+
+
+@app.get("/health/ready")
+def ready():
+    try:
+        with connect() as connection:
+            connection.execute("SELECT 1")
+    except (psycopg.Error, KeyError):
+        return failure(503, "DATABASE_UNAVAILABLE", "Database unavailable")
+    return {"status": "ready"}
+
+
+@app.exception_handler(HTTPError)
+async def http_error(request: Request, error: HTTPError):
+    if error.status_code == 503:
+        return failure(503, "DATABASE_UNAVAILABLE", "Database unavailable")
+    if error.status_code == 404 and "ticket_id" in request.path_params:
+        return failure(404, "TICKET_NOT_FOUND", "Ticket not found")
+    if isinstance(error.__cause__, ClassificationFailed):
+        return failure(500, "CLASSIFICATION_FAILED", "Ticket classification failed")
+    if error.status_code >= 500:
+        return failure(500, "INTERNAL_ERROR", "Internal server error")
+    return failure(error.status_code, "HTTP_ERROR", "Request failed")
 
 
 @app.exception_handler(RequestValidationError)
@@ -78,15 +137,12 @@ async def invalid_request(_request: Request, error: RequestValidationError) -> R
         {"loc": item["loc"], "msg": item["msg"], "type": item["type"]}
         for item in error.errors()
     ]
-    return Response(
-        dumps({"detail": detail}),
-        status_code=422,
-        media_type="application/json",
-    )
+    return failure(422, "VALIDATION_ERROR", "Invalid request", details=detail)
 
 
-@app.post("/tickets", status_code=status.HTTP_201_CREATED)
-def create_ticket(ticket: TicketCreate) -> CreatedTicket:
+@app.post("/tickets", status_code=status.HTTP_201_CREATED, responses={422: ticket_errors[422]})
+@tracer.start_as_current_span("ticket.create", record_exception=False)
+def create_ticket(ticket: TicketCreate, request: Request) -> CreatedTicket:
     try:
         with connect() as connection:
             row = connection.execute(
@@ -100,13 +156,14 @@ def create_ticket(ticket: TicketCreate) -> CreatedTicket:
             ).fetchone()
             created_ticket = CreatedTicket.model_validate(row)
     except (psycopg.Error, KeyError, ValidationError) as error:
-        logger.exception("Could not create ticket")
         raise ticket_database_error(error, "Could not create ticket") from error
+    request.state.ticket_id = created_ticket.id
     return created_ticket
 
 
-@app.get("/tickets/{ticket_id}")
-def read_ticket(ticket_id: int) -> Ticket:
+@app.get("/tickets/{ticket_id}", responses=ticket_errors)
+def read_ticket(ticket_id: int, request: Request) -> Ticket:
+    request.state.ticket_id = ticket_id
     try:
         with connect() as connection:
             row = connection.execute(
@@ -166,6 +223,7 @@ class ClassificationFailed(Exception):
     pass
 
 
+@tracer.start_as_current_span("ticket.classify", record_exception=False)
 def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[Ticket]:
     decision: dict[str, object] = {}
     trigger = "forced" if force else ("worker" if ticket_id is None else "manual")
@@ -229,31 +287,40 @@ def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[T
             decision.pop("category", None)
             decision.pop("priority", None)
             decision.update(outcome="transaction_failed", error_type=type(error).__name__)
-            logger.warning("Ticket classification %s", dumps(decision))
+            event("ticket.classification", logging.WARNING, **decision)
         raise
 
     if decision["outcome"] == "classification_failed":
-        logger.warning("Ticket classification %s", dumps(decision))
+        event("ticket.classification", logging.WARNING, **decision)
         raise ClassificationFailed
-    logger.info("Ticket classification %s", dumps(decision))
+    event("ticket.classification", logging.INFO, **decision)
     return ticket
 
 
 def classify_pending_tickets(stop: Event) -> None:
     while not stop.is_set():
         if "DATABASE_URL" in environ:
-            try:
-                if classify_ticket(None) is not None:
-                    continue
-            except ClassificationFailed:
-                continue
-            except psycopg.Error as error:
-                logger.warning("Ticket worker database error (%s)", type(error).__name__)
+            with capture() as suppress:
+                with tracer.start_as_current_span("ticket.process") as span:
+                    try:
+                        ticket = classify_ticket(None)
+                    except ClassificationFailed:
+                        span.set_status(trace.StatusCode.ERROR)
+                        continue
+                    except psycopg.Error as error:
+                        span.set_status(trace.StatusCode.ERROR)
+                        event("worker.database_error", logging.WARNING, error_type=type(error).__name__)
+                    else:
+                        if ticket is not None:
+                            span.set_attribute("ticket.id", ticket.id)
+                            continue
+                        suppress()
         stop.wait(0.25)
 
 
-@app.post("/tickets/{ticket_id}/classify")
-def classify_ticket_on_demand(ticket_id: int, force: bool = False) -> Ticket:
+@app.post("/tickets/{ticket_id}/classify", responses=ticket_errors)
+def classify_ticket_on_demand(ticket_id: int, request: Request, force: bool = False) -> Ticket:
+    request.state.ticket_id = ticket_id
     try:
         ticket = classify_ticket(ticket_id, force)
     except ClassificationFailed as error:

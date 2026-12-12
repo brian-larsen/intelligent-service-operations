@@ -1,3 +1,4 @@
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -120,7 +121,7 @@ def test_invalid_ticket_returns_422_without_inserting(client, database_url, payl
     response = client.post("/tickets", json=payload)
 
     assert response.status_code == 422
-    assert ["body", field] in [error["loc"] for error in response.json()["detail"]]
+    assert ["body", field] in [error["loc"] for error in assert_error(response, 422, "VALIDATION_ERROR")["details"]]
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT count(*) FROM tickets").fetchone() == (0,)
 
@@ -134,7 +135,7 @@ def test_invalid_title_can_be_reported_as_json(client, title):
     )
 
     assert response.status_code == 422
-    assert response.json()["detail"][0]["loc"] == ["body", "title"]
+    assert assert_error(response, 422, "VALIDATION_ERROR")["details"][0]["loc"] == ["body", "title"]
 
 
 def test_unavailable_database_returns_503(client, monkeypatch):
@@ -144,7 +145,7 @@ def test_unavailable_database_returns_503(client, monkeypatch):
     response = client.post("/tickets", json={"title": "Help", "description": "Request"})
 
     assert response.status_code == 503
-    assert response.json() == {"detail": "Database unavailable"}
+    assert_error(response, 503, "DATABASE_UNAVAILABLE")
 
 
 def test_failed_commit_returns_500_without_inserting(client, database_url):
@@ -160,7 +161,7 @@ def test_failed_commit_returns_500_without_inserting(client, database_url):
     response = client.post("/tickets", json={"title": "Help", "description": "Request"})
 
     assert response.status_code == 500
-    assert response.json() == {"detail": "Could not create ticket"}
+    assert_error(response, 500, "INTERNAL_ERROR")
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT count(*) FROM tickets").fetchone() == (0,)
 
@@ -295,7 +296,7 @@ def test_force_reclassifies_and_preserves_last_result_on_failure(client, databas
 
     stored = client.get("/tickets/1").json()
     assert client.post("/tickets/1/classify").json() == stored
-    assert "Ticket classification" not in caplog.text
+    assert "ticket.classification" not in caplog.text
 
     updated = client.post("/tickets/1/classify?force=true")
     assert updated.status_code == 200
@@ -305,7 +306,7 @@ def test_force_reclassifies_and_preserves_last_result_on_failure(client, databas
 
     caplog.clear()
     set_classification_failure(database_url, True)
-    assert client.post("/tickets/1/classify?force=true").status_code == 500
+    assert_error(client.post("/tickets/1/classify?force=true"), 500, "CLASSIFICATION_FAILED")
     assert client.get("/tickets/1").json() == updated.json()
     assert '"trigger": "forced"' in caplog.text
     assert '"outcome": "classification_failed"' in caplog.text
@@ -367,11 +368,99 @@ def test_worker_and_manual_request_share_one_initial_decision(database_url, capl
             )
 
     decisions = [record for record in caplog.records
-                 if record.getMessage().startswith("Ticket classification ")]
+                 if record.name == "tickets" and json.loads(record.getMessage())["event"] == "ticket.classification"]
     assert len(decisions) == 1
     assert '"outcome": "classified"' in decisions[0].getMessage()
 
 
 def test_missing_ticket_returns_404(client, database_url):
-    assert client.get("/tickets/1").status_code == 404
-    assert client.post("/tickets/1/classify").status_code == 404
+    assert_error(client.get("/tickets/1"), 404, "TICKET_NOT_FOUND")
+    assert_error(client.post("/tickets/1/classify"), 404, "TICKET_NOT_FOUND")
+
+
+def assert_error(response, status, code):
+    assert response.status_code == status
+    error = response.json()["error"]
+    assert error["code"] == code
+    assert error["message"]
+    assert error["trace_id"] == response.headers["x-trace-id"]
+    assert len(error["trace_id"]) == 32
+    return error
+
+
+def test_health_tracks_database_access(client, database_url, monkeypatch):
+    assert client.get("/health/ready").status_code == 200
+    monkeypatch.setenv("DATABASE_URL", "host=/tmp/iso-missing")
+    assert_error(client.get("/health/ready"), 503, "DATABASE_UNAVAILABLE")
+    assert client.get("/health/live").status_code == 200
+
+
+def test_request_and_worker_correlation(client, database_url, caplog):
+    client.get("/health/live")
+    client.get("/health/ready")
+    invalid = client.get("/tickets/private-path?secret=private-query",
+                         headers={"Authorization": "private-token"})
+    assert_error(invalid, 422, "VALIDATION_ERROR")
+    created = client.post("/tickets", json={"title": "private-title", "description": "private-body"})
+    ticket_id = created.json()["id"]
+    wait_for_classification(client, ticket_id)
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "tickets"]
+    requests = [e for e in events if e["event"] == "http.request.completed"]
+    assert requests[0]["route"] == "/tickets/{ticket_id}"
+    assert requests[0]["trace_id"] == invalid.headers["x-trace-id"]
+    creation, = [e for e in requests if e["trace_id"] == created.headers["x-trace-id"]]
+    decision, = [e for e in events if e["event"] == "ticket.classification"]
+    assert decision["ticket_id"] == creation["ticket_id"] == ticket_id
+    assert int(decision["trace_id"], 16) and decision["trace_id"] != creation["trace_id"]
+    assert creation["duration_ms"] >= 0 and creation["status_code"] == 201
+    assert "private-" not in json.dumps(events)
+
+
+def test_optional_export(database_url):
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    payloads = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payloads.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            subprocess.run([sys.executable, "-c", """
+from fastapi.testclient import TestClient
+from main import app
+from time import sleep
+import os
+with TestClient(app) as client:
+    client.get('/health/ready')
+    client.get('/tickets/private-path?q=private-query', headers={'Authorization':'private-header'})
+    r = client.post('/tickets', json={'title':'private-title','description':'private-body'})
+    assert r.status_code == 201
+    sleep(1)
+    os.environ['DATABASE_URL'] = 'host=/tmp/iso-missing'
+    assert client.get('/health/ready').status_code == 503
+"""], check=True, timeout=20, env=dict(os.environ, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint))
+        finally:
+            server.shutdown()
+            thread.join()
+    assert payloads and b"private-" not in b"".join(payloads)
+    spans = [span for data in payloads
+             for resource in ExportTraceServiceRequest.FromString(data).resource_spans
+             for scope in resource.scope_spans for span in scope.spans]
+    names = [s.name for s in spans]
+    assert names.count("GET /health/ready") == names.count("ticket.process") == 1
+    assert {"POST /tickets", "ticket.create", "ticket.classify"} <= set(names)
+    assert any(s.name.startswith("INSERT") for s in spans)
+    traces = {s.name: s.trace_id for s in spans}
+    assert traces["POST /tickets"] == traces["ticket.create"] != traces["ticket.process"]
+    assert traces["ticket.process"] == traces["ticket.classify"]
