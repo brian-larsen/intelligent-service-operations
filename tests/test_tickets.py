@@ -36,9 +36,11 @@ def database_url(monkeypatch):
 
 
 @pytest.fixture
-def client(request):
+def client(request, monkeypatch):
     if "database_url" in request.fixturenames:
         request.getfixturevalue("database_url")
+    else:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
 
     from main import app
 
@@ -162,6 +164,7 @@ def test_failed_commit_returns_500_without_inserting(client, database_url):
 
     assert response.status_code == 500
     assert_error(response, 500, "INTERNAL_ERROR")
+    assert "allowed_statuses" not in response.text
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT count(*) FROM tickets").fetchone() == (0,)
 
@@ -401,6 +404,8 @@ def test_request_and_worker_correlation(client, database_url, caplog):
     invalid = client.get("/tickets/private-path?secret=private-query",
                          headers={"Authorization": "private-token"})
     assert_error(invalid, 422, "VALIDATION_ERROR")
+    bad_force = client.post("/tickets/42/classify?force=private-force")
+    assert_error(bad_force, 422, "VALIDATION_ERROR")
     created = client.post("/tickets", json={"title": "private-title", "description": "private-body"})
     ticket_id = created.json()["id"]
     wait_for_classification(client, ticket_id)
@@ -408,6 +413,7 @@ def test_request_and_worker_correlation(client, database_url, caplog):
     requests = [e for e in events if e["event"] == "http.request.completed"]
     assert requests[0]["route"] == "/tickets/{ticket_id}"
     assert requests[0]["trace_id"] == invalid.headers["x-trace-id"]
+    assert requests[1]["ticket_id"] == 42
     creation, = [e for e in requests if e["trace_id"] == created.headers["x-trace-id"]]
     decision, = [e for e in events if e["event"] == "ticket.classification"]
     assert decision["ticket_id"] == creation["ticket_id"] == ticket_id
@@ -439,16 +445,21 @@ def test_optional_export(database_url):
             subprocess.run([sys.executable, "-c", """
 from fastapi.testclient import TestClient
 from main import app
-from time import sleep
+from time import monotonic, sleep
 import os
 with TestClient(app) as client:
     client.get('/health/ready')
     client.get('/tickets/private-path?q=private-query', headers={'Authorization':'private-header'})
     r = client.post('/tickets', json={'title':'private-title','description':'private-body'})
     assert r.status_code == 201
-    sleep(1)
-    os.environ['DATABASE_URL'] = 'host=/tmp/iso-missing'
-    assert client.get('/health/ready').status_code == 503
+    deadline = monotonic() + 5
+    while client.get('/tickets/' + str(r.json()['id'])).json()['status'] != 'classified':
+        assert monotonic() < deadline
+        sleep(0.05)
+# Exercise the failed probe after stopping the worker.
+client = TestClient(app)
+os.environ['DATABASE_URL'] = 'host=/tmp/iso-missing'
+assert client.get('/health/ready').status_code == 503
 """], check=True, timeout=20, env=dict(os.environ, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint))
         finally:
             server.shutdown()
@@ -464,3 +475,17 @@ with TestClient(app) as client:
     traces = {s.name: s.trace_id for s in spans}
     assert traces["POST /tickets"] == traces["ticket.create"] != traces["ticket.process"]
     assert traces["ticket.process"] == traces["ticket.classify"]
+
+
+def test_worker_classifies_direct_inserts_without_decoding_creation_time(database_url):
+    from main import app
+
+    with psycopg.connect(database_url) as connection:
+        connection.execute("""
+            INSERT INTO tickets (id, title, description, created_at) VALUES
+              (1, 'Refund', 'Help', 'infinity'), (2, 'Webhook', 'Help', now())
+        """)
+    with TestClient(app) as client:
+        assert wait_for_classification(client, 2)["status"] == "classified"
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute("SELECT category FROM tickets WHERE id=1").fetchone() == ("billing",)

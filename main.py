@@ -17,7 +17,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
 
-from telemetry import capture, event, failure, observe, provider, tracer
+from telemetry import capture, database_unavailable, event, failure, internal_error, observe, provider, tracer
 
 TicketText = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
 
@@ -38,7 +38,7 @@ class TicketCreate(BaseModel):
         return value
 
 
-class Ticket(BaseModel):
+class ClassificationInput(BaseModel):
     id: int
     title: str
     description: str
@@ -47,6 +47,9 @@ class Ticket(BaseModel):
     category: Optional[str]
     priority: Optional[str]
     status: Literal["pending", "classified", "classification_failed"]
+
+
+class Ticket(ClassificationInput):
     created_at: datetime
 
 
@@ -108,25 +111,28 @@ def live():
 
 
 @app.get("/health/ready")
-def ready():
+def ready(request: Request):
     try:
         with connect() as connection:
             connection.execute("SELECT 1")
-    except (psycopg.Error, KeyError):
-        return failure(503, "DATABASE_UNAVAILABLE", "Database unavailable")
+    except (psycopg.Error, KeyError) as error:
+        request.state.error_type = type(error).__name__
+        return database_unavailable()
     return {"status": "ready"}
 
 
 @app.exception_handler(HTTPError)
 async def http_error(request: Request, error: HTTPError):
+    if error.__cause__:
+        request.state.error_type = type(error.__cause__).__name__
     if error.status_code == 503:
-        return failure(503, "DATABASE_UNAVAILABLE", "Database unavailable")
+        return database_unavailable()
     if error.status_code == 404 and "ticket_id" in request.path_params:
         return failure(404, "TICKET_NOT_FOUND", "Ticket not found")
     if isinstance(error.__cause__, ClassificationFailed):
         return failure(500, "CLASSIFICATION_FAILED", "Ticket classification failed")
     if error.status_code >= 500:
-        return failure(500, "INTERNAL_ERROR", "Internal server error")
+        return internal_error()
     return failure(error.status_code, "HTTP_ERROR", "Request failed")
 
 
@@ -224,7 +230,8 @@ class ClassificationFailed(Exception):
 
 
 @tracer.start_as_current_span("ticket.classify", record_exception=False)
-def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[Ticket]:
+def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[ClassificationInput]:
+    failed = False
     decision: dict[str, object] = {}
     trigger = "forced" if force else ("worker" if ticket_id is None else "manual")
     try:
@@ -233,7 +240,8 @@ def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[T
                 connection.execute("SET LOCAL statement_timeout = '5s'")
                 row = connection.execute(
                     """
-                    SELECT * FROM tickets WHERE status = 'pending'
+                    SELECT id, title, description, category_hint, priority_hint, category, priority, status
+                    FROM tickets WHERE status = 'pending'
                     ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
                     """
                 ).fetchone()
@@ -244,7 +252,7 @@ def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[T
             if row is None:
                 return None
 
-            ticket = Ticket.model_validate(row)
+            ticket = (ClassificationInput if ticket_id is None else Ticket).model_validate(row)
             previously_classified = ticket.status == "classified"
             if previously_classified and not force:
                 return ticket
@@ -262,22 +270,24 @@ def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[T
                         ticket.priority_hint, texts
                     )
                     decision.update(category_source=category_source, priority_source=priority_source)
-                    updated = connection.execute(
+                    cursor = connection.execute(
                         """
                         UPDATE tickets SET category = %s, priority = %s, status = 'classified'
                         WHERE id = %s RETURNING *
                         """,
                         (category, priority, ticket.id),
-                    ).fetchone()
-                    ticket = Ticket.model_validate(updated)
+                    )
+                    if ticket_id is not None:
+                        ticket = Ticket.model_validate(cursor.fetchone())
                     # Check deferred constraints while the changes can still be rolled back
                     # to the savepoint without releasing the Ticket lock.
                     connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
             except Exception as error:
+                failed = True
                 if not previously_classified:
                     connection.execute(
                         "UPDATE tickets SET status = 'classification_failed' WHERE id = %s",
-                        (decision["ticket_id"],),
+                        (ticket.id,),
                     )
                 decision.update(outcome="classification_failed", error_type=type(error).__name__)
             else:
@@ -290,7 +300,7 @@ def classify_ticket(ticket_id: Optional[int], force: bool = False) -> Optional[T
             event("ticket.classification", logging.WARNING, **decision)
         raise
 
-    if decision["outcome"] == "classification_failed":
+    if failed:
         event("ticket.classification", logging.WARNING, **decision)
         raise ClassificationFailed
     event("ticket.classification", logging.INFO, **decision)
@@ -329,10 +339,13 @@ def classify_ticket_on_demand(ticket_id: int, request: Request, force: bool = Fa
         raise ticket_database_error(error, "Could not classify ticket") from error
     if ticket is None:
         raise HTTPException(404, "Ticket not found")
+    assert isinstance(ticket, Ticket)
     return ticket
 
 
 def ticket_database_error(error: Exception, detail: str) -> HTTPException:
+    if isinstance(error, KeyError):
+        return HTTPException(503, "Database unavailable")
     if isinstance(error, psycopg.OperationalError) and (
         error.sqlstate is None
         or error.sqlstate.startswith("08")

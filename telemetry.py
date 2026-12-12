@@ -94,13 +94,22 @@ def failure(status, code, message, **fields):
                                        **fields)}, status_code=status)
 
 
+def database_unavailable():
+    return failure(503, "DATABASE_UNAVAILABLE", "Database unavailable")
+
+
+def internal_error():
+    return failure(500, "INTERNAL_ERROR", "Internal server error")
+
+
 async def observe(request: Request, call_next):
     start = perf_counter()
     with capture() as suppress, tracer.start_as_current_span("HTTP", kind=trace.SpanKind.SERVER) as span:
         try:
             response = await call_next(request)
-        except Exception:
-            response = failure(500, "INTERNAL_ERROR", "Internal server error")
+        except Exception as error:
+            request.state.error_type = type(error).__name__
+            response = internal_error()
         route = getattr(request.scope.get("route"), "path", "unmatched")
         method = request.method
         status = response.status_code
@@ -112,7 +121,12 @@ async def observe(request: Request, call_next):
             span.set_status(trace.StatusCode.ERROR)
         if status != 200 or route not in ("/health/live", "/health/ready"):
             ticket_id = getattr(request.state, "ticket_id", None)
+            raw_id = request.path_params.get("ticket_id", "")
+            if ticket_id is None and len(raw_id) <= 11 and raw_id.removeprefix("-").isdecimal():
+                ticket_id = int(raw_id)
             fields = {}
+            if hasattr(request.state, "error_type"):
+                fields["error_type"] = request.state.error_type
             if ticket_id is not None:
                 fields["ticket_id"] = ticket_id
             event("http.request.completed", logging.ERROR if status >= 500 else logging.INFO,
