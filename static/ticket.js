@@ -5,7 +5,18 @@ const controls = [...form.querySelectorAll("input, textarea, select")];
 const message = document.querySelector("[role=status]");
 const results = document.querySelector("table");
 const another = byId("another");
-let ticketId = sessionStorage.getItem("ticketId");
+let ticketId = null;
+
+// Storage may be blocked or full. The current page can still track a confirmed Ticket.
+function useStorage(action) {
+  try {
+    action(sessionStorage);
+  } catch {
+    byId("storage-warning").hidden = false;
+  }
+}
+
+useStorage(storage => { ticketId = storage.getItem("ticketId"); });
 
 async function start() {
   const response = await fetch("/classification-options");
@@ -22,8 +33,7 @@ function unlock() {
   message.textContent = "";
 }
 
-function invalid(errors) {
-  unlock();
+function showValidationErrors(errors) {
   for (const control of controls) {
     const error = errors[control.id] || "";
     byId(control.id + "-error").textContent = error;
@@ -46,10 +56,11 @@ form.onsubmit = async event => {
   const errors = {};
   if (!byId("title").value.trim()) errors.title = "Enter a title.";
   if (!byId("description").value.trim()) errors.description = "Enter a description.";
-  if (invalid(errors)) return;
+  if (showValidationErrors(errors)) return;
   const body = Object.fromEntries(controls.map(control => [control.id, control.value || null]));
   fields.disabled = true;
   message.textContent = "Saving Ticket…";
+  let ticket;
   try {
     const response = await fetch("/tickets", {
       method: "POST",
@@ -57,20 +68,22 @@ form.onsubmit = async event => {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(30000)
     });
-    const ticket = await response.json();
+    ticket = await response.json();
     if (response.status === 422) {
+      unlock();
       for (const {loc, msg} of ticket.error.details) errors[loc.at(-1)] = msg;
-      if (!invalid(errors)) message.textContent = "Please check the Ticket details.";
+      if (!showValidationErrors(errors)) message.textContent = "Please check the Ticket details.";
       return;
     }
     if (response.status !== 201 || !Number.isInteger(ticket.id)) throw new Error();
     ticketId = String(ticket.id);
-    sessionStorage.setItem("ticketId", ticketId);
-    watch(ticket);
   } catch {
     message.textContent = "Could not confirm creation. Submitting again may create a duplicate Ticket.";
     byId("review").hidden = false;
+    return;
   }
+  useStorage(storage => storage.setItem("ticketId", ticketId));
+  watch(ticket);
 };
 
 const resume = byId("resume");
@@ -143,7 +156,7 @@ function display(ticket) {
 }
 
 another.onclick = () => {
-  sessionStorage.removeItem("ticketId");
+  useStorage(storage => storage.removeItem("ticketId"));
   ticketId = null;
   resume.hidden = retry.hidden = results.hidden = another.hidden = true;
   form.reset();

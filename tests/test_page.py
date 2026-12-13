@@ -102,8 +102,11 @@ def test_resume_pending_and_retry_failed_classification(page):
     expect(page.get_by_label("Title")).to_be_disabled()
     page.clock.fast_forward(30001)
     expect(page.get_by_role("status")).to_contain_text("may still be pending")
+    with page.expect_response("**/tickets/42"):
+        page.get_by_text("Check Status Again").click()
+    expect(page.get_by_role("status")).to_contain_text("pending")
     ticket["status"] = "classification_failed"
-    page.get_by_text("Check Status Again").click()
+    expect(page.get_by_role("status")).to_contain_text("Classification failed")
     retry = page.get_by_text("Retry Classification")
     page.route("**/tickets/42/classify", lambda route: route.fulfill(
         status=500, json={"error": {"code": "CLASSIFICATION_FAILED"}}
@@ -114,4 +117,16 @@ def test_resume_pending_and_retry_failed_classification(page):
     ticket.update(status="classified", category="billing", priority="urgent")
     page.route("**/tickets/42/classify", lambda route: route.fulfill(json=ticket))
     retry.click()
+    expect(page.get_by_role("cell", name="urgent")).to_be_visible()
+
+
+def test_confirmed_ticket_remains_visible_if_storage_is_full(page):
+    page.add_init_script("""
+        Storage.prototype.setItem = () => {
+            throw new DOMException("Storage full", "QuotaExceededError");
+        };
+    """)
+    page.reload()
+    submit(page)
+    expect(page.get_by_role("status")).to_contain_text("Ticket #")
     expect(page.get_by_role("cell", name="urgent")).to_be_visible()
