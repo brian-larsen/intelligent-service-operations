@@ -3,3 +3,5 @@
 !telemetry.py
 !requirements.txt
 !smoke.py
+!static/
+!static/**

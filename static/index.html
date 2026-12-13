@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Support Ticket</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/ticket.js"></script>
+</head>
+<body>
+<main>
+  <header>Service operations</header>
+  <h1>Support Ticket</h1>
+  <form novalidate>
+    <fieldset disabled>
+      <label for="title">Title (required)</label>
+      <input id="title" required aria-describedby="title-error">
+      <span id="title-error"></span>
+      <label for="description">Description (required)</label>
+      <textarea id="description" required rows="4" aria-describedby="description-error"></textarea>
+      <span id="description-error"></span>
+      <div class="hints">
+        <div>
+          <label for="category_hint">Suggested Category</label>
+          <select id="category_hint" aria-describedby="category_hint-error"><option value="">No suggestion</option></select>
+          <span id="category_hint-error"></span>
+        </div>
+        <div>
+          <label for="priority_hint">Suggested Priority</label>
+          <select id="priority_hint" aria-describedby="priority_hint-error"><option value="">No suggestion</option></select>
+          <span id="priority_hint-error"></span>
+        </div>
+      </div>
+      <p>Suggestions are optional. Matching rules can override either suggestion.</p>
+      <button>Submit Ticket</button>
+    </fieldset>
+  </form>
+  <section aria-label="Classification">
+    <h2 role="status">Loading options…</h2>
+    <table hidden>
+      <thead><tr><th>Field</th><th>Suggested</th><th>Assigned</th></tr></thead>
+      <tbody>
+        <tr><th>Category</th><td></td><td></td></tr>
+        <tr><th>Priority</th><td></td><td></td></tr>
+      </tbody>
+    </table>
+    <button hidden id="resume">Check Status Again</button>
+    <button hidden id="retry">Retry Classification</button>
+    <button hidden id="review">Return to Form</button>
+    <button hidden id="another">Submit Another Ticket</button>
+  </section>
+</main>
+</body>
+</html>

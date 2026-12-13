@@ -489,3 +489,14 @@ def test_worker_classifies_direct_inserts_without_decoding_creation_time(databas
         assert wait_for_classification(client, 2)["status"] == "classified"
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT category FROM tickets WHERE id=1").fetchone() == ("billing",)
+
+
+def test_classification_options_publish_supported_values_only(client):
+    response = client.get("/classification-options")
+    assert response.status_code == 200
+    assert response.json() == {
+        "categories": [
+            "security", "account access", "billing", "integration", "bug", "feature request", "other"
+        ],
+        "priorities": ["urgent", "high", "normal", "low"],
+    }

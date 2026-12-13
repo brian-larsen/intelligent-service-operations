@@ -18,6 +18,17 @@ docker compose run --rm smoke-test
 
 The smoke test prints a pending Ticket ID followed by `classified as billing, urgent`.
 Run the last command again to create another Ticket. No seed data is required.
+Open [Support Ticket](http://localhost:8000/) to enter a title, description and
+optional suggestions. Matching rules can override your suggestions. The page
+checks the saved Ticket every second and shows suggestions beside assigned
+values. Refresh the same tab to recover the current Ticket.
+
+After 30 seconds, **Check Status Again** resumes checking. **Retry Classification**
+retries a failed Classification on the same Ticket. **Submit Another Ticket**
+clears the form and forgets the ID in this tab. The saved Ticket stays in
+PostgreSQL. If creation is unconfirmed, **Return to Form** lets you review
+your inputs. Submitting again could create a duplicate.
+
 Open [interactive API docs](http://localhost:8000/docs) to explore the API.
 Stop with `docker compose down`. The named volume retains Tickets across starts.
 
@@ -157,6 +168,21 @@ unset DATABASE_URL
 python -m mypy main.py telemetry.py smoke.py tests
 python -m pytest
 ```
+
+### Browser tests
+
+With the development environment activated and the Compose API running
+from the build above, run
+
+```sh
+python -m playwright install chromium
+export TICKET_URL=http://127.0.0.1:8000
+python -m pytest tests/test_page.py
+```
+
+The browser tests create real Tickets in the Compose database. Use a disposable
+instance. Set both `TICKET_URL` and `TEST_DATABASE_URL` to run the complete
+suite with `python -m pytest`. Without `TICKET_URL`, browser tests are skipped.
 
 ## Roadmap
 

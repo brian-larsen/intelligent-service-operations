@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
 from os import environ
+from pathlib import Path
 from re import IGNORECASE, compile, escape
 from threading import Event, Thread
 from typing import Annotated, Literal, Optional, Union
@@ -10,6 +11,8 @@ from typing import Annotated, Literal, Optional, Union
 import psycopg
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from opentelemetry import trace
 from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
 from starlette.exceptions import HTTPException as HTTPError
@@ -353,3 +356,20 @@ def ticket_database_error(error: Exception, detail: str) -> HTTPException:
     ):
         return HTTPException(503, "Database unavailable")
     return HTTPException(500, detail)
+
+
+@app.get("/classification-options")
+def classification_options() -> dict[str, list[str]]:
+    return {
+        "categories": [value for value, _ in CATEGORY_RULES],
+        "priorities": [value for value, _ in PRIORITY_RULES],
+    }
+
+
+STATIC = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def landing_page() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
